@@ -75,6 +75,19 @@ relm4 = { version = "=0.11.0", default-features = false, features = ["macros", "
 [workspace.lints.rust]
 unsafe_code = "deny"
 
+[profile.dev]
+# Line tables only for first-party crates: file/line in backtraces and panic
+# locations, without the large variable/type DWARF. Dependencies below skip
+# debug info entirely.
+debug = 1
+
 [profile.dev.package."*"]
 # KDFs (600k PBKDF2 rounds, Argon2) are painfully slow unoptimized.
 opt-level = 2
+# Dependencies are already optimized, so DWARF for them buys little and costs
+# a lot; without this the ~400-crate GTK/crypto tree balloons target/debug.
+debug = false
+
+[profile.release]
+# Distribution binaries only; drop the symbol table.
+strip = true
