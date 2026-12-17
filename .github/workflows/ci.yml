@@ -64,7 +64,7 @@ jobs:
       # Public read-only cache for devenv's own tooling. Every dependency below
       # it comes from cache.nixos.org. To also cache this repo's built shell,
       # create a Cachix cache and add its name + CACHIX_AUTH_TOKEN here.
-      - uses: cachix/cachix-action@v17
+      - uses: cachix/cachix-action@v18
         with:
           name: devenv
 
