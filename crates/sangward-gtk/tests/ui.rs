@@ -183,6 +183,40 @@ impl Ui {
         self.get::<gtk::Button>(name).emit_clicked();
     }
 
+    /// Find a global shortcut on the window matching `accel` (e.g. `"<Control>f"`)
+    /// and activate its `ShortcutAction`.
+    fn trigger_shortcut(&self, accel: &str) -> bool {
+        let want = gtk::ShortcutTrigger::parse_string(accel)
+            .unwrap_or_else(|| panic!("invalid shortcut {accel:?}"))
+            .to_str();
+        let controllers = self.window.observe_controllers();
+        for i in 0..controllers.n_items() {
+            let Some(ctrl) = controllers
+                .item(i)
+                .and_downcast::<gtk::ShortcutController>()
+            else {
+                continue;
+            };
+            if ctrl.scope() != gtk::ShortcutScope::Global {
+                continue;
+            }
+            for j in 0..ctrl.n_items() {
+                let Some(sc) = ctrl.item(j).and_downcast::<gtk::Shortcut>() else {
+                    continue;
+                };
+                if sc.trigger().is_some_and(|t| t.to_str() == want) {
+                    let action = sc.action().expect("shortcut has an action");
+                    return action.activate(
+                        gtk::ShortcutActionFlags::empty(),
+                        &self.window,
+                        sc.arguments().as_ref(),
+                    );
+                }
+            }
+        }
+        panic!("no global shortcut matching {accel:?} on window");
+    }
+
     fn list_len(&self) -> usize {
         let list = self.get::<gtk::Widget>(names::LIST);
         if let Some(lv) = list.downcast_ref::<gtk::ListView>() {
@@ -418,6 +452,21 @@ fn small_vault_flow() {
     let user_row = ui.get::<adw::ActionRow>(names::DETAIL_USERNAME);
     assert_eq!(user_row.subtitle().as_deref(), Some("octocat"));
 
+    // Ctrl+F focuses the search box and selects its existing query from anywhere in the vault.
+    ui.focus_widget(names::COPY_PASSWORD);
+    assert!(!ui.has_keyboard_focus(names::SEARCH));
+    assert!(ui.trigger_shortcut("<Control>f"));
+    assert!(
+        pump_until(Duration::from_secs(3), || ui
+            .has_keyboard_focus(names::SEARCH)),
+        "Ctrl+F did not focus the search box"
+    );
+    assert_eq!(
+        ui.get::<gtk::SearchEntry>(names::SEARCH).selection_bounds(),
+        Some((0, 6)),
+        "Ctrl+F did not select the existing search query"
+    );
+
     // Reveal fetches the secret from the agent on demand.
     let pw_row = ui.get::<adw::ActionRow>(names::DETAIL_PASSWORD);
     assert_eq!(pw_row.subtitle().as_deref(), Some("••••••••"));
@@ -451,6 +500,21 @@ fn small_vault_flow() {
         formats.contain_mime_type("x-kde-passwordManagerHint"),
         "password-manager hint missing: {formats}"
     );
+
+    // Ctrl+, opens Preferences from anywhere in the window.
+    assert!(ui.trigger_shortcut("<Control>comma"));
+    assert!(
+        pump_until(Duration::from_secs(5), || ui
+            .window
+            .visible_dialog()
+            .is_some()),
+        "preferences dialog did not open via Ctrl+,"
+    );
+    ui.window.visible_dialog().unwrap().close();
+    assert!(pump_until(Duration::from_secs(5), || ui
+        .window
+        .visible_dialog()
+        .is_none()));
 
     // Preferences: opening the dialog, changing both timeouts, and having them
     // persisted (and the auto-lock pushed to the running agent).
@@ -536,6 +600,83 @@ fn small_vault_flow() {
     let seen = ui.submit_to_vault(names::UNLOCK, &[names::UNLOCK_PASSWORD], 5);
     println!("    unlock progress: {seen:?}");
     assert_eq!(seen.first().map(String::as_str), Some("Unlocking…"));
+
+    // Background inactivity auto-lock must visibly lock the app without needing
+    // a failing Copy click first, clearing both the list and the clipboard.
+    ui.type_into(names::SEARCH, "github");
+    assert!(pump_until(Duration::from_secs(5), || ui.list_len() == 1));
+    ui.select_row(0);
+    assert!(pump_until(Duration::from_secs(5), || ui
+        .get::<gtk::Label>(names::DETAIL_TITLE)
+        .label()
+        == "GitHub"));
+    ui.click(names::COPY_PASSWORD);
+    assert!(
+        pump_until(Duration::from_secs(5), || clip.content().is_some()),
+        "password not copied before auto-lock check"
+    );
+    let (al_tx, al_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ctl = sangward_ipc::Client::new(sangward_ipc::default_socket_path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res = rt.block_on(ctl.simple(&sangward_ipc::Request::SetAutoLock { seconds: 1 }));
+        let _ = al_tx.send(res);
+    });
+    assert!(
+        pump_until(Duration::from_secs(5), || al_rx
+            .try_recv()
+            .is_ok_and(|r| r.is_ok())),
+        "failed to shorten agent auto-lock for test"
+    );
+    ui.wait_screen("unlock", Duration::from_secs(6));
+    assert_eq!(ui.list_len(), 0, "list not cleared on background auto-lock");
+    assert!(
+        pump_until(Duration::from_secs(2), || clip.content().is_none()),
+        "clipboard not cleared on background auto-lock"
+    );
+    assert!(
+        pump_until(Duration::from_secs(3), || ui
+            .has_keyboard_focus(names::UNLOCK_PASSWORD)),
+        "unlock password field not focused on background auto-lock"
+    );
+    assert!(
+        !ui.get::<gtk::Label>(names::ERROR_UNLOCK).is_visible(),
+        "unexpected error banner shown after clean auto-lock"
+    );
+    // Ctrl+F is disabled off the vault screen and does not steal focus.
+    assert!(!ui.trigger_shortcut("<Control>f"));
+
+    // External unlock (e.g. from the CLI) is pushed to the GUI immediately.
+    let pw = env("SW_TEST_USER1_PASSWORD");
+    let (ul_tx, ul_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ctl = sangward_ipc::Client::new(sangward_ipc::default_socket_path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res = rt.block_on(async {
+            ctl.simple(&sangward_ipc::Request::SetAutoLock { seconds: 900 })
+                .await?;
+            ctl.simple(&sangward_ipc::Request::Unlock {
+                password: sangward_ipc::Sensitive::new(pw),
+            })
+            .await
+        });
+        let _ = ul_tx.send(res);
+    });
+    assert!(
+        pump_until(LONG, || ul_rx.try_recv().is_ok_and(|r| r.is_ok())),
+        "external unlock failed"
+    );
+    ui.wait_screen("vault", Duration::from_secs(5));
+    assert!(
+        pump_until(Duration::from_secs(5), || ui.list_len() == 5),
+        "vault items did not load after external unlock"
+    );
     ui.window.close();
 }
 

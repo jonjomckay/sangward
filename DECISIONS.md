@@ -87,8 +87,10 @@ Judgement calls made while building the MVP, roughly in order of impact.
 ## Agent / IPC
 
 - One request per connection by default; the server also accepts several
-  frames per connection. JSON with a 4-byte big-endian length prefix and a
-  16 MiB cap.
+  frames per connection. `Subscribe` turns a connection into a server-push
+  stream of `Response::Status` frames backed by a lock-free `tokio::sync::watch`
+  channel, so GUI frontends react immediately to auto-lock and CLI lock/unlock
+  without polling. JSON with a 4-byte big-endian length prefix and a 16 MiB cap.
 - `sangward-ipc::Sensitive` is a dependency-free secret string (redacted
   `Debug`, volatile wipe on drop), so the IPC crate stays serde + tokio only.
 - One account per agent. Logging in again replaces the cached account.
@@ -96,8 +98,8 @@ Judgement calls made while building the MVP, roughly in order of impact.
   holding JSON `{device_id, refresh_token}`.
 - Exit codes: Locked=3, LoggedOut=4, InvalidCredentials=5,
   InvalidTwoFactor=6, NotFound=7, Network=8, Policy=9.
-- `Status`/`Ping` don't reset the inactivity timer, so GUI polling can't keep
-  the vault unlocked forever.
+- `Status`/`Ping`/`Subscribe` don't reset the inactivity timer, so passive
+  status checks or subscriptions can't keep the vault unlocked forever.
 - After an agent restart with the in-memory store, unlock still works from the
   cache, but sync reports "log in again". With the Secret Service store, the
   refresh token survives restarts.

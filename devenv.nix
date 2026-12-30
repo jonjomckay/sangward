@@ -24,6 +24,8 @@
     pkgs.dbus
     pkgs.procps
     pkgs.coreutils
+    # Prune stale Rust artifacts in target/ without forcing full rebuilds.
+    pkgs.cargo-sweep
   ];
 
   languages.rust = {
@@ -63,6 +65,10 @@
   };
 
   enterShell = ''
+    if [ -z "''${CI:-}" ] && [ -d target ]; then
+      cargo sweep --time 14 >/dev/null 2>&1 || true
+      cargo sweep --maxsize 4GB >/dev/null 2>&1 || true
+    fi
     echo "sangward dev shell: $(rustc --version), just $(just --version 2>/dev/null)"
   '';
 }

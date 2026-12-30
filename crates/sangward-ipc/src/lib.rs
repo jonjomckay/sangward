@@ -1,9 +1,11 @@
 //! IPC protocol between sangward frontends and `sangward-agent`.
 //!
 //! Wire format: each message is a 4-byte big-endian length followed by a UTF-8
-//! JSON document. One request yields exactly one response. The protocol is
-//! deliberately tiny and depends only on serde + tokio, so any frontend (GTK,
-//! CLI, a future Slint/Qt app, or a non-Rust client) can implement it.
+//! JSON document. One request yields one response, except `Request::Subscribe`,
+//! which streams `Response::Status` frames until the connection closes. The
+//! protocol is deliberately tiny and depends only on serde + tokio, so any
+//! frontend (GTK, CLI, a future Slint/Qt app, or a non-Rust client) can
+//! implement it.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -107,6 +109,10 @@ pub enum SecretField {
 pub enum Request {
     Ping,
     Status,
+    /// Subscribe to status changes on this connection. The agent replies
+    /// immediately with the current `Response::Status` and then pushes a new
+    /// `Response::Status` whenever the status changes until the connection closes.
+    Subscribe,
     Login {
         server: ServerConfig,
         email: String,
@@ -141,9 +147,9 @@ pub enum Request {
 
 impl Request {
     /// Whether this request counts as user activity for the auto-lock timer.
-    /// Passive polling (`Ping`, `Status`) must not keep the vault open.
+    /// Passive queries (`Ping`, `Status`, `Subscribe`) must not keep the vault open.
     pub fn is_activity(&self) -> bool {
-        !matches!(self, Request::Ping | Request::Status)
+        !matches!(self, Request::Ping | Request::Status | Request::Subscribe)
     }
 }
 
@@ -469,6 +475,32 @@ impl Client {
             other => Err(unexpected(&other)),
         }
     }
+
+    /// Open a status subscription. The first [`StatusSubscription::next`] yields
+    /// the current status; subsequent calls yield each change as it happens.
+    pub async fn subscribe(&self) -> Result<StatusSubscription, IpcError> {
+        let mut stream = UnixStream::connect(&self.socket).await?;
+        write_frame(&mut stream, &Request::Subscribe).await?;
+        Ok(StatusSubscription { stream })
+    }
+}
+
+/// Live stream of `StatusInfo` frames pushed by `sangward-agent`.
+pub struct StatusSubscription {
+    stream: UnixStream,
+}
+
+impl StatusSubscription {
+    /// Wait for the next pushed status, or `Ok(None)` when the agent closes
+    /// the stream cleanly.
+    pub async fn next(&mut self) -> Result<Option<StatusInfo>, IpcError> {
+        match read_frame::<_, Response>(&mut self.stream).await? {
+            None => Ok(None),
+            Some(Response::Status(s)) => Ok(Some(s)),
+            Some(Response::Error { kind, message }) => Err(IpcError::Agent { kind, message }),
+            Some(other) => Err(unexpected(&other)),
+        }
+    }
 }
 
 fn unexpected(r: &Response) -> IpcError {
@@ -535,6 +567,7 @@ mod tests {
     fn activity_classification() {
         assert!(!Request::Status.is_activity());
         assert!(!Request::Ping.is_activity());
+        assert!(!Request::Subscribe.is_activity());
         assert!(Request::List.is_activity());
     }
 }
