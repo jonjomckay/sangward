@@ -43,9 +43,16 @@ gtk-smoke:
 
 # In-process GTK UI tests (Xvfb, private D-Bus): real App component, widgets driven
 # by name, main-loop stall budget (SW_UI_MAX_STALL_MS) on a large vault.
+# Defaults to debug locally (no extra target/release); set SW_UI_PROFILE=release
+# (as `just check` does) to measure release performance.
 # Optional arg: a single scenario name.
 gtk-ui *scenario:
     scripts/gtk-ui-test.sh {{scenario}}
+
+# Prune stale Rust build artifacts from target/ without forcing a full rebuild.
+sweep maxsize="3GB":
+    cargo sweep --time 14
+    cargo sweep --maxsize {{maxsize}}
 
 # Capture docs/demo.gif from the seeded harness (run harness-up + seed first).
 capture-readme:
@@ -77,6 +84,6 @@ check:
     just test
     just e2e
     just gtk-smoke
-    just gtk-ui
+    SW_UI_PROFILE=release just gtk-ui
     just lint
     echo "check: all green"

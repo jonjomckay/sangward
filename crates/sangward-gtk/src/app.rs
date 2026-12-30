@@ -42,6 +42,8 @@ pub struct App {
     /// One-shot: refocus the password field when the window is reopened from
     /// the tray. `update_view` takes `&self`, hence the cell.
     refocus_on_show: Cell<bool>,
+    /// One-shot: focus and select the vault search entry (Ctrl+F).
+    focus_search: Cell<bool>,
     /// Revealed password for the selected item (cleared on selection change/lock).
     revealed: Option<Sensitive>,
     /// Pending login (kept for the TOTP step); password wiped after use.
@@ -89,6 +91,8 @@ pub enum Msg {
     SetClipboardClear(u64),
     /// Vault inactivity auto-lock timeout, in seconds.
     SetAutoLock(u64),
+    /// Focus and select the vault search entry (Ctrl+F).
+    FocusSearch,
     ClipboardTick,
     Tray(TrayCommand),
 }
@@ -105,7 +109,8 @@ pub enum Cmd {
     LoggedOut(Result<(), UiError>),
     CopyValue(CopyTarget, Result<Sensitive, UiError>),
     Revealed(Result<Option<Sensitive>, UiError>),
-    Status(Result<StatusInfo, UiError>),
+    StatusChanged(StatusInfo),
+    StatusStreamClosed,
     AutoLockSet(Result<(), UiError>),
     QuitReady,
 }
@@ -122,7 +127,8 @@ impl std::fmt::Debug for Cmd {
             Cmd::LoggedOut(_) => "LoggedOut",
             Cmd::CopyValue(..) => "CopyValue",
             Cmd::Revealed(_) => "Revealed",
-            Cmd::Status(_) => "Status",
+            Cmd::StatusChanged(_) => "StatusChanged",
+            Cmd::StatusStreamClosed => "StatusStreamClosed",
             Cmd::AutoLockSet(_) => "AutoLockSet",
             Cmd::QuitReady => "QuitReady",
         };
@@ -155,6 +161,7 @@ pub struct Widgets {
     rendered_selected: Option<String>,
     empty_label: gtk::Label,
     search: gtk::SearchEntry,
+    search_action: gtk::gio::SimpleAction,
     detail_title: gtk::Label,
     detail_kind: gtk::Label,
     detail_user: adw::ActionRow,
@@ -176,9 +183,10 @@ impl App {
     }
 
     fn set_state(&mut self, s: AppState) {
-        if self.state != s {
-            tracing::info!(screen = screen_name(s), "screen changed");
+        if self.state == s {
+            return;
         }
+        tracing::info!(screen = screen_name(s), "screen changed");
         self.state = s;
         if matches!(s, AppState::Locked | AppState::LoggedOut) {
             self.vault.clear();
@@ -192,6 +200,11 @@ impl App {
                 _ => TrayState::LoggedOut,
             });
         }
+    }
+
+    fn set_error(&mut self, msg: String) {
+        self.toast(&msg);
+        self.error = Some(msg);
     }
 
     fn flush_clipboard(&mut self) {
@@ -215,7 +228,7 @@ impl App {
         if e.kind == Some(sangward_ipc::ErrorKind::Locked) {
             self.set_state(AppState::Locked);
         }
-        self.error = Some(e.message);
+        self.set_error(e.message);
     }
 }
 
@@ -957,14 +970,35 @@ impl Component for App {
         settings_dialog.set_title("Preferences");
         settings_dialog.add(&preferences_page);
 
-        // Ctrl+, opens Preferences, per the GNOME HIG.
-        if let Some(app) = window.application() {
-            let action = gtk::gio::SimpleAction::new("preferences", None);
+        // Window actions and keyboard shortcuts. Registered on the window (not
+        // `window.application()`, which Relm4 only attaches after `init`) so
+        // they work both in the app and in headless component tests.
+        let prefs_action = gtk::gio::SimpleAction::new("preferences", None);
+        {
             let s = sender.clone();
-            action.connect_activate(move |_, _| s.input(Msg::ShowSettings));
-            app.add_action(&action);
-            app.set_accels_for_action("app.preferences", &["<Control>comma"]);
+            prefs_action.connect_activate(move |_, _| s.input(Msg::ShowSettings));
         }
+        window.add_action(&prefs_action);
+
+        let search_action = gtk::gio::SimpleAction::new("search", None);
+        search_action.set_enabled(false);
+        {
+            let s = sender.clone();
+            search_action.connect_activate(move |_, _| s.input(Msg::FocusSearch));
+        }
+        window.add_action(&search_action);
+
+        let shortcuts = gtk::ShortcutController::new();
+        shortcuts.set_scope(gtk::ShortcutScope::Global);
+        shortcuts.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("<Control>comma"),
+            Some(gtk::NamedAction::new("win.preferences")),
+        ));
+        shortcuts.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("<Control>f"),
+            Some(gtk::NamedAction::new("win.search")),
+        ));
+        window.add_controller(shortcuts);
 
         // Closing hides to tray (if we have one); Quit lives in the tray/menu.
         {
@@ -1039,6 +1073,7 @@ impl Component for App {
             items_loading: false,
             refocus: false,
             refocus_on_show: Cell::new(false),
+            focus_search: Cell::new(false),
             revealed: None,
             pending_login: None,
             clipboard: GdkClipboard::default_display(),
@@ -1067,6 +1102,7 @@ impl Component for App {
             rendered_selected: None,
             empty_label,
             search,
+            search_action,
             detail_title,
             detail_kind,
             detail_user,
@@ -1084,7 +1120,9 @@ impl Component for App {
     }
 
     fn update(&mut self, msg: Msg, sender: ComponentSender<Self>, root: &Self::Root) {
-        self.error = None;
+        if !matches!(msg, Msg::ClipboardTick | Msg::FocusSearch) {
+            self.error = None;
+        }
         self.refocus = false;
         let Some(ctl) = self.ctl() else {
             if let Msg::Quit | Msg::Tray(TrayCommand::Quit) = msg
@@ -1197,8 +1235,6 @@ impl Component for App {
                 root.present();
                 // Coming back on a password screen should be ready to type.
                 self.refocus_on_show.set(true);
-                // Refresh state: the agent may have auto-locked while hidden.
-                sender.oneshot_command(async move { Cmd::Status(ctl.status().await) });
             }
             Msg::HideWindow => {
                 if self.tray.is_some() {
@@ -1227,7 +1263,11 @@ impl Component for App {
                 self.settings.keep_agent_running = v;
                 let _ = self.settings.save();
             }
-            Msg::ShowSettings => self.settings_dialog.present(Some(root)),
+            Msg::ShowSettings => {
+                if root.visible_dialog().is_none() {
+                    self.settings_dialog.present(Some(root));
+                }
+            }
             Msg::SetClipboardClear(secs) => {
                 if secs == 0 {
                     return;
@@ -1245,6 +1285,11 @@ impl Component for App {
                 sender.oneshot_command(
                     async move { Cmd::AutoLockSet(ctl.set_auto_lock(secs).await) },
                 );
+            }
+            Msg::FocusSearch => {
+                if self.screen() == "vault" && root.visible_dialog().is_none() {
+                    self.focus_search.set(true);
+                }
             }
             Msg::ClipboardTick => {
                 if let Some(tok) = self.auto_clear.due(Instant::now())
@@ -1266,6 +1311,7 @@ impl Component for App {
             Cmd::Connected(Ok((ctl, status))) => {
                 self.ctl = Some(ctl.clone());
                 self.apply_status(&status, &sender);
+                self.start_status_watch(&sender);
                 // An agent that was already running (Keep agent running, or a
                 // systemd unit) may not have our saved timeout; make it match
                 // so the Preferences value is the one that applies.
@@ -1278,11 +1324,20 @@ impl Component for App {
             }
             Cmd::Connected(Err(e)) => {
                 tracing::error!("cannot reach agent: {e}");
-                self.error = Some(e);
+                self.set_error(e);
                 self.set_state(AppState::Connecting);
             }
-            Cmd::Status(Ok(s)) => self.apply_status(&s, &sender),
-            Cmd::Status(Err(e)) => self.fail(e),
+            Cmd::StatusChanged(s) => {
+                if self.quitting || self.busy.is_some() || self.state == AppState::Syncing {
+                    return;
+                }
+                self.apply_status(&s, &sender);
+            }
+            Cmd::StatusStreamClosed => {
+                if !self.quitting && self.state == AppState::Unlocked {
+                    self.set_state(AppState::Locked);
+                }
+            }
             Cmd::AutoLockSet(Ok(())) => {}
             Cmd::AutoLockSet(Err(e)) => self.fail(e),
             Cmd::LoginDone(Ok(LoginOutcome::Success)) | Cmd::UnlockDone(Ok(())) => {
@@ -1361,8 +1416,8 @@ impl Component for App {
                         after,
                     ));
                 }
-                Some(Err(e)) => self.error = Some(e.to_string()),
-                None => self.error = Some("No clipboard available".into()),
+                Some(Err(e)) => self.set_error(e.to_string()),
+                None => self.set_error("No clipboard available".into()),
             },
             Cmd::CopyValue(_, Err(e)) => self.fail(e),
             Cmd::Revealed(Ok(v)) => self.revealed = v,
@@ -1376,14 +1431,12 @@ impl Component for App {
                 }
             }
         }
-        if let Some(e) = &self.error {
-            self.toast(e);
-        }
     }
 
     fn update_view(&self, w: &mut Widgets, _sender: ComponentSender<Self>) {
         let screen = self.screen();
         w.stack.set_visible_child_name(screen);
+        w.search_action.set_enabled(screen == "vault");
         let busy = self.busy.map(|b| b.text);
         let refocus = self.refocus;
         // Focus the master-password field when a password screen first appears
@@ -1516,10 +1569,54 @@ impl Component for App {
             }
         }
         w.rendered_selected = self.vault.selected().map(|i| i.id.clone());
+        if self.focus_search.replace(false) && screen == "vault" {
+            w.split.set_show_content(false);
+            w.search.grab_focus();
+            w.search.select_region(0, -1);
+        }
     }
 }
 
 impl App {
+    /// Listen for pushed agent status changes over a single `Subscribe`
+    /// connection so auto-lock and CLI lock/unlock update the UI immediately
+    /// without polling.
+    fn start_status_watch(&self, sender: &ComponentSender<Self>) {
+        let Some(ctl) = self.ctl() else {
+            return;
+        };
+        sender.command(|out, shutdown| async move {
+            let _ = shutdown
+                .register(async move {
+                    let mut sub = match ctl.subscribe().await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::warn!("status subscription failed: {e}");
+                            let _ = out.send(Cmd::StatusStreamClosed);
+                            return;
+                        }
+                    };
+                    loop {
+                        match sub.next().await {
+                            Ok(Some(status)) => {
+                                if out.send(Cmd::StatusChanged(status)).is_err() {
+                                    return;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                tracing::debug!("status subscription ended: {e}");
+                                break;
+                            }
+                        }
+                    }
+                    let _ = out.send(Cmd::StatusStreamClosed);
+                })
+                .drop_on_shutdown()
+                .await;
+        });
+    }
+
     fn apply_status(&mut self, s: &StatusInfo, sender: &ComponentSender<Self>) {
         let st = AppState::from(s.state);
         let was = self.state;

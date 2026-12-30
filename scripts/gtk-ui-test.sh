@@ -5,13 +5,25 @@
 set -euo pipefail
 
 : "${SW_VW_URL:?run inside the devenv shell}" "${SW_CA_CERT:?}" "${SW_FIXTURES:?}"
-jq -e .large "$SW_FIXTURES" >/dev/null 2>&1 || { echo "gtk-ui-test: run 'just seed' (incl. seed-large) first" >&2; exit 1; }
+if [[ $# -eq 0 || "${1:-}" == "large_vault_stays_responsive" ]]; then
+  jq -e .large "$SW_FIXTURES" >/dev/null 2>&1 || { echo "gtk-ui-test: run 'just seed' (incl. seed-large) first" >&2; exit 1; }
+else
+  jq -e '.users[0].items' "$SW_FIXTURES" >/dev/null 2>&1 || { echo "gtk-ui-test: run 'scripts/seed.sh' first" >&2; exit 1; }
+fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-# Release build: the stall budget is about the app, not unoptimised debug code.
-cargo build -q --release -p sangward-agent
-cargo test -q --release -p sangward-gtk --test ui --no-run
-UI_BIN="$(cargo test -q --release -p sangward-gtk --test ui --no-run --message-format=json 2>/dev/null \
+# Debug by default locally so single-scenario runs reuse target/debug instead of
+# creating a second ~1.5 GB target/release tree (`just check` sets release).
+PROFILE="${SW_UI_PROFILE:-debug}"
+case "$PROFILE" in
+  debug)   PROFILE_FLAGS=() ;;
+  release) PROFILE_FLAGS=(--release) ;;
+  *) echo "gtk-ui-test: SW_UI_PROFILE must be 'debug' or 'release' (got '$PROFILE')" >&2; exit 2 ;;
+esac
+
+cargo build -q "${PROFILE_FLAGS[@]}" -p sangward-agent
+cargo test -q "${PROFILE_FLAGS[@]}" -p sangward-gtk --test ui --no-run
+UI_BIN="$(cargo test -q "${PROFILE_FLAGS[@]}" -p sangward-gtk --test ui --no-run --message-format=json 2>/dev/null \
   | jq -r 'select(.reason=="compiler-artifact" and .target.name=="ui" and .executable!=null) | .executable' | tail -1)"
 [[ -x "$UI_BIN" ]] || { echo "gtk-ui-test: could not locate ui test binary" >&2; exit 1; }
 
@@ -25,7 +37,7 @@ export XDG_RUNTIME_DIR="$tmp/run" XDG_DATA_HOME="$tmp/data" XDG_CONFIG_HOME="$tm
 mkdir -p "$XDG_RUNTIME_DIR" "$HOME" && chmod 700 "$XDG_RUNTIME_DIR"
 
 export SSL_CERT_FILE="$SW_CA_CERT"
-export SANGWARD_AGENT_BIN="$ROOT/target/release/sangward-agent"
+export SANGWARD_AGENT_BIN="$ROOT/target/$PROFILE/sangward-agent"
 export SANGWARD_GTK_AGENT_ARGS="--secret-store memory"
 export SANGWARD_AGENT_LOG="$ROOT/target/gtk-ui-agent.log"
 export SANGWARD_LOG=info NO_COLOR=1 GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none GDK_DEBUG=no-portals RUST_BACKTRACE=1

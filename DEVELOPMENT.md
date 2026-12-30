@@ -78,7 +78,7 @@ through it.
   equal the agent's UID, or it is refused.
 - **Keys**: the user key and org keys live in `secrecy::SecretBox`, are
   `mlock`ed when the kernel allows it, and are zeroized on lock, on auto-lock
-  (default 15 min of inactivity; status polling doesn't count) and on exit.
+  (default 15 min of inactivity; `Status`/`Subscribe` don't count) and on exit.
 - **Vault stays encrypted** in memory and on disk. `List` decrypts only name,
   username and URI host. Passwords, notes and TOTP seeds are decrypted one
   field at a time on `GetSecret`/`GenerateTotp`.
@@ -135,7 +135,8 @@ ExecStart=%h/.local/bin/sangward-agent --socket %t/sangward/agent.sock
 | `just capture-vectors` | Copies freshly captured vectors from `target/vectors` into `crates/sangward-core/tests/vectors/`, used by plain `cargo test`. |
 | `just e2e` | Agent with the in-memory SecretStore and temp XDG dirs, driven by `sangward`: 2FA login, sync/list/get vs fixtures, lock/unlock, wrong password, auto-lock, peer-UID check, large-vault responsiveness, log-leak grep. |
 | `just gtk-smoke` | `sangward-gtk` under `xvfb-run` with a private D-Bus; it must reach the login screen. |
-| `just gtk-ui [scenario]` | In-process UI tests (`crates/sangward-gtk/tests/ui.rs`): launches the real `App`, finds widgets by `sangward_gtk::names`, drives them, and pumps the GLib loop. Checks login/unlock progress feedback, and a 16 ms heartbeat measures the longest main-loop stall, which must stay under `SW_UI_MAX_STALL_MS` on the 5000-item vault. |
+| `just gtk-ui [scenario]` | In-process UI tests (`crates/sangward-gtk/tests/ui.rs`): launches the real `App`, finds widgets by `sangward_gtk::names`, drives them, and pumps the GLib loop. Checks login/unlock progress feedback, shortcuts, auto-lock push updates, and a 16 ms heartbeat stall budget (`SW_UI_MAX_STALL_MS`). Defaults to debug locally; `just check` runs with `SW_UI_PROFILE=release`. |
+| `just sweep [maxsize]` | Prunes stale Cargo build artifacts in `target/` (`cargo-sweep`) without forcing a full rebuild. `enterShell` also sweeps artifacts older than 14 days and caps `target/` at 4 GB locally. |
 | `just check` | All of the above plus `clippy -D warnings` and `fmt --check`; always runs harness-down. |
 
 The cross-validation runs both ways: our client decrypts data encrypted by the

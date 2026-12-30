@@ -96,6 +96,10 @@ impl Controller {
         Ok(self.client.status().await?)
     }
 
+    pub async fn subscribe(&self) -> Result<sangward_ipc::StatusSubscription, UiError> {
+        Ok(self.client.subscribe().await?)
+    }
+
     pub async fn login(
         &self,
         server: ServerConfig,

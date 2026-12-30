@@ -34,6 +34,7 @@ pub struct Agent {
     account: Option<CacheFile>,
     unlocked: Option<Unlocked>,
     pub shutdown_requested: bool,
+    status_tx: tokio::sync::watch::Sender<StatusInfo>,
 }
 
 type Res = Result<Response, (ErrorKind, String)>;
@@ -74,6 +75,19 @@ impl Agent {
                 None
             }
         };
+        let initial = StatusInfo {
+            state: if account.is_some() {
+                LockState::Locked
+            } else {
+                LockState::LoggedOut
+            },
+            email: account.as_ref().map(|a| a.account.email.clone()),
+            server: account.as_ref().map(|a| a.account.endpoints.base.clone()),
+            last_sync: account.as_ref().and_then(|a| a.last_sync),
+            auto_lock_seconds: auto_lock.as_secs(),
+            protocol_version: PROTOCOL_VERSION,
+        };
+        let (status_tx, _) = tokio::sync::watch::channel(initial);
         Self {
             cache,
             secrets,
@@ -82,7 +96,24 @@ impl Agent {
             account,
             unlocked: None,
             shutdown_requested: false,
+            status_tx,
         }
+    }
+
+    pub fn subscribe_status(&self) -> tokio::sync::watch::Receiver<StatusInfo> {
+        self.status_tx.subscribe()
+    }
+
+    fn notify_status(&self) {
+        let next = self.status();
+        self.status_tx.send_if_modified(|cur| {
+            if *cur != next {
+                *cur = next;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub fn state(&self) -> LockState {
@@ -97,6 +128,7 @@ impl Agent {
     pub fn lock(&mut self) {
         if self.unlocked.take().is_some() {
             tracing::info!("vault locked");
+            self.notify_status();
         }
     }
 
@@ -117,6 +149,7 @@ impl Agent {
         }
         let name = request_name(&req);
         let res = self.dispatch(req).await;
+        self.notify_status();
         match res {
             Ok(r) => r,
             Err((kind, message)) => {
@@ -132,6 +165,10 @@ impl Agent {
                 protocol_version: PROTOCOL_VERSION,
             }),
             Request::Status => Ok(Response::Status(self.status())),
+            Request::Subscribe => err(
+                ErrorKind::BadRequest,
+                "subscribe must be handled at the connection layer",
+            ),
             Request::Login {
                 server,
                 email,
@@ -505,6 +542,7 @@ fn request_name(r: &Request) -> &'static str {
     match r {
         Request::Ping => "ping",
         Request::Status => "status",
+        Request::Subscribe => "subscribe",
         Request::Login { .. } => "login",
         Request::Unlock { .. } => "unlock",
         Request::Lock => "lock",

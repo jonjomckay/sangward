@@ -95,6 +95,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         secrets,
         Duration::from_secs(args.auto_lock_secs),
     )));
+    let status_rx = agent.lock().await.subscribe_status();
     let our_uid = hardening::current_uid();
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
 
@@ -120,9 +121,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
                     Err(e) => { tracing::warn!(error = %e, "accept failed"); continue; }
                 };
                 let agent = agent.clone();
+                let status_rx = status_rx.clone();
                 let stop_tx = stop_tx.clone();
+                let conn_stop_rx = stop_rx.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = serve(stream, our_uid, agent, stop_tx).await {
+                    if let Err(e) = serve(stream, our_uid, agent, status_rx, stop_tx, conn_stop_rx).await {
                         tracing::debug!(error = %e, "connection ended with error");
                     }
                 });
@@ -165,7 +168,9 @@ async fn serve(
     mut stream: UnixStream,
     our_uid: u32,
     agent: Arc<Mutex<Agent>>,
+    status_rx: tokio::sync::watch::Receiver<sangward_ipc::StatusInfo>,
     stop: tokio::sync::watch::Sender<bool>,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), sangward_ipc::IpcError> {
     // SO_PEERCRED: reject any peer that is not our own UID.
     let cred = stream.peer_cred()?;
@@ -179,12 +184,52 @@ async fn serve(
         return Ok(());
     }
     while let Some(req) = read_frame::<_, Request>(&mut stream).await? {
+        if matches!(req, Request::Subscribe) {
+            serve_subscribe(&mut stream, status_rx, stop_rx).await?;
+            break;
+        }
         let shutdown = matches!(req, Request::Shutdown);
         let resp = agent.lock().await.handle(req).await;
         write_frame(&mut stream, &resp).await?;
         if shutdown {
             let _ = stop.send(true);
             break;
+        }
+    }
+    Ok(())
+}
+
+/// Push `Response::Status` frames over `stream` whenever the agent's status
+/// changes, without holding the agent mutex.
+async fn serve_subscribe(
+    stream: &mut UnixStream,
+    mut status_rx: tokio::sync::watch::Receiver<sangward_ipc::StatusInfo>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), sangward_ipc::IpcError> {
+    use tokio::io::AsyncReadExt;
+
+    let (mut reader, mut writer) = stream.split();
+    let initial = status_rx.borrow_and_update().clone();
+    write_frame(&mut writer, &Response::Status(initial)).await?;
+    let mut eof_buf = [0u8; 1];
+    loop {
+        tokio::select! {
+            changed = status_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let next = status_rx.borrow_and_update().clone();
+                write_frame(&mut writer, &Response::Status(next)).await?;
+            }
+            _ = stop_rx.changed() => {
+                if status_rx.has_changed().unwrap_or(false) {
+                    let next = status_rx.borrow_and_update().clone();
+                    let _ = write_frame(&mut writer, &Response::Status(next)).await;
+                }
+                break;
+            }
+            // Exit promptly if the client closes the socket while idle.
+            _ = reader.read(&mut eof_buf) => break,
         }
     }
     Ok(())
@@ -206,11 +251,18 @@ mod tests {
             Arc::new(InMemorySecretStore::new()),
             Duration::from_secs(900),
         )));
-        let (tx, _rx) = tokio::sync::watch::channel(false);
+        let status_rx = agent.lock().await.subscribe_status();
+        let (tx, rx) = tokio::sync::watch::channel(false);
         let h = tokio::spawn(async move {
             loop {
                 let (s, _) = listener.accept().await.unwrap();
-                let _ = serve(s, required_uid, agent.clone(), tx.clone()).await;
+                let agent = agent.clone();
+                let status_rx = status_rx.clone();
+                let tx = tx.clone();
+                let rx = rx.clone();
+                tokio::spawn(async move {
+                    let _ = serve(s, required_uid, agent, status_rx, tx, rx).await;
+                });
             }
         });
         (socket, h)
@@ -239,6 +291,37 @@ mod tests {
         assert_eq!(mode(&socket), 0o600);
         // A second agent must refuse to steal a live socket.
         assert!(bind(&socket).await.is_err());
+        h.abort();
+    }
+
+    #[tokio::test]
+    async fn subscribe_pushes_status_changes_and_closes_on_shutdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (socket, h) = agent_on_socket(tmp.path(), hardening::current_uid()).await;
+        let client = Client::new(&socket);
+
+        let mut sub = client.subscribe().await.unwrap();
+        let initial = sub.next().await.unwrap().expect("initial status");
+        assert_eq!(initial.state, LockState::LoggedOut);
+        assert_eq!(initial.auto_lock_seconds, 900);
+
+        client
+            .simple(&Request::SetAutoLock { seconds: 120 })
+            .await
+            .unwrap();
+        let updated = tokio::time::timeout(Duration::from_secs(2), sub.next())
+            .await
+            .expect("timed out waiting for pushed status")
+            .unwrap()
+            .expect("updated status");
+        assert_eq!(updated.auto_lock_seconds, 120);
+
+        client.simple(&Request::Shutdown).await.unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(2), sub.next())
+            .await
+            .expect("timed out waiting for stream close")
+            .unwrap();
+        assert!(closed.is_none());
         h.abort();
     }
 }
