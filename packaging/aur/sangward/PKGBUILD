@@ -1,6 +1,6 @@
 # Maintainer: Jonjo McKay <jonjomckay@users.noreply.github.com>
 pkgname=sangward
-pkgver=0.1.2
+pkgver=0.1.3
 pkgrel=1
 pkgdesc='Fast, native desktop client for self-hosted Bitwarden and Vaultwarden vaults'
 arch=('x86_64' 'aarch64')
@@ -23,7 +23,7 @@ options=('!debug' '!lto')
 source=(
   "$pkgname-$pkgver.tar.gz::https://github.com/jonjomckay/sangward/archive/refs/tags/v$pkgver.tar.gz"
 )
-sha256sums=('c801c9061918caa035acb567dbce1b129978cd5918cfbab5be38c6cb86e5483f')
+sha256sums=('e539e05d9d3c28f2fcc47fd312167fca0d883641c02e03033e232948eb903aad')
 
 prepare() {
   cd "$pkgname-$pkgver"

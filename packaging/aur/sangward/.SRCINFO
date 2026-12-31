@@ -1,6 +1,6 @@
 pkgbase = sangward
 	pkgdesc = Fast, native desktop client for self-hosted Bitwarden and Vaultwarden vaults
-	pkgver = 0.1.2
+	pkgver = 0.1.3
 	pkgrel = 1
 	url = https://github.com/jonjomckay/sangward
 	arch = x86_64
@@ -19,7 +19,7 @@ pkgbase = sangward
 	conflicts = sangward-git
 	options = !debug
 	options = !lto
-	source = sangward-0.1.2.tar.gz::https://github.com/jonjomckay/sangward/archive/refs/tags/v0.1.2.tar.gz
-	sha256sums = c801c9061918caa035acb567dbce1b129978cd5918cfbab5be38c6cb86e5483f
+	source = sangward-0.1.3.tar.gz::https://github.com/jonjomckay/sangward/archive/refs/tags/v0.1.3.tar.gz
+	sha256sums = e539e05d9d3c28f2fcc47fd312167fca0d883641c02e03033e232948eb903aad
 
 pkgname = sangward
