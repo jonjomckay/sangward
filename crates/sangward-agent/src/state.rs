@@ -33,8 +33,16 @@ pub struct Agent {
     pub last_activity: Instant,
     account: Option<CacheFile>,
     unlocked: Option<Unlocked>,
+    session: Option<Session>,
     pub shutdown_requested: bool,
     status_tx: tokio::sync::watch::Sender<StatusInfo>,
+}
+
+struct Session {
+    server: String,
+    email: String,
+    credentials: StoredCredentials,
+    dirty: bool,
 }
 
 type Res = Result<Response, (ErrorKind, String)>;
@@ -95,6 +103,7 @@ impl Agent {
             last_activity: Instant::now(),
             account,
             unlocked: None,
+            session: None,
             shutdown_requested: false,
             status_tx,
         }
@@ -130,6 +139,9 @@ impl Agent {
             tracing::info!("vault locked");
             self.notify_status();
         }
+        if self.session.as_ref().is_some_and(|s| !s.dirty) {
+            self.session = None;
+        }
     }
 
     /// Called periodically; locks if idle past the timeout.
@@ -153,7 +165,11 @@ impl Agent {
         match res {
             Ok(r) => r,
             Err((kind, message)) => {
-                tracing::info!(request = name, ?kind, "request failed");
+                if kind == ErrorKind::LoggedOut {
+                    tracing::info!(request = name, ?kind, reason = %message, "request failed");
+                } else {
+                    tracing::info!(request = name, ?kind, "request failed");
+                }
                 Response::Error { kind, message }
             }
         }
@@ -344,23 +360,19 @@ impl Agent {
         drop(hash);
         drop(password);
 
-        if let Err(e) = self
-            .secrets
-            .store(
-                &endpoints.base,
-                &email,
-                &StoredCredentials {
-                    device_id,
-                    refresh_token: tokens.refresh_token.clone(),
-                },
-            )
-            .await
-        {
-            tracing::warn!(error = %e, "could not store refresh token in keychain; unlock after restart will need a full login");
-        }
-
-        // Replace any previous account.
+        // Replace any previous account before installing the new session.
         self.lock();
+        self.session = Some(Session {
+            server: endpoints.base.clone(),
+            email: email.clone(),
+            credentials: StoredCredentials {
+                device_id,
+                refresh_token: tokens.refresh_token.clone(),
+            },
+            dirty: true,
+        });
+        self.persist_session().await;
+
         let file = CacheFile {
             version: CACHE_VERSION,
             account: Account {
@@ -427,12 +439,17 @@ impl Agent {
 
         // Refresh the session silently so a later sync works; failure is not fatal for unlock.
         if let Err((kind, msg)) = self.ensure_access_token().await {
-            tracing::info!(?kind, "token refresh after unlock failed: {msg}");
+            if kind == ErrorKind::LoggedOut {
+                tracing::info!(?kind, "token refresh after unlock failed: {msg}");
+            } else {
+                tracing::info!(?kind, "token refresh after unlock failed");
+            }
         }
         Ok(Response::Ok)
     }
 
     async fn ensure_access_token(&mut self) -> Result<String, (ErrorKind, String)> {
+        self.persist_session().await;
         let file = self
             .account
             .as_ref()
@@ -448,18 +465,36 @@ impl Agent {
         }
         let endpoints = file.account.endpoints.clone();
         let email = file.account.email.clone();
-        let creds = self
-            .secrets
-            .load(&endpoints.base, &email)
-            .await
-            .map_err(|e| (ErrorKind::Internal, e.to_string()))?
-            .ok_or((
-                ErrorKind::LoggedOut,
-                "no stored session; log in again".to_owned(),
-            ))?;
-        let rt = creds.refresh_token.as_ref().ok_or((
+        if !self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.server == endpoints.base && s.email == email)
+        {
+            let credentials = self
+                .secrets
+                .load(&endpoints.base, &email)
+                .await
+                .map_err(|e| {
+                    (
+                        ErrorKind::Internal,
+                        format!("Cannot read saved session from keyring: {e}"),
+                    )
+                })?
+                .ok_or((
+                    ErrorKind::LoggedOut,
+                    "No saved session; log in again to sync".to_owned(),
+                ))?;
+            self.session = Some(Session {
+                server: endpoints.base.clone(),
+                email,
+                credentials,
+                dirty: false,
+            });
+        }
+        let session = self.session.as_ref().expect("session loaded");
+        let rt = session.credentials.refresh_token.as_ref().ok_or((
             ErrorKind::LoggedOut,
-            "no stored session; log in again".to_owned(),
+            "No saved session; log in again to sync".to_owned(),
         ))?;
         let api = ApiClient::new(endpoints.clone()).map_err(api_err)?;
         let tokens = api.refresh(rt.expose_secret()).await.map_err(api_err)?;
@@ -467,13 +502,10 @@ impl Agent {
         if let Some(new_rt) = tokens.refresh_token.clone()
             && new_rt.expose_secret() != rt.expose_secret()
         {
-            let updated = StoredCredentials {
-                device_id: creds.device_id.clone(),
-                refresh_token: Some(new_rt),
-            };
-            if let Err(e) = self.secrets.store(&endpoints.base, &email, &updated).await {
-                tracing::warn!(error = %e, "could not update refresh token in keychain");
-            }
+            let session = self.session.as_mut().expect("session loaded");
+            session.credentials.refresh_token = Some(new_rt);
+            session.dirty = true;
+            self.persist_session().await;
         }
         let access = tokens.access_token.expose_secret().to_owned();
         if let Some(u) = self.unlocked.as_mut() {
@@ -481,6 +513,20 @@ impl Agent {
             u.access_expires_at = tokens.expires_at;
         }
         Ok(access)
+    }
+
+    async fn persist_session(&mut self) {
+        let Some(session) = self.session.as_mut().filter(|s| s.dirty) else {
+            return;
+        };
+        match self
+            .secrets
+            .store(&session.server, &session.email, &session.credentials)
+            .await
+        {
+            Ok(()) => session.dirty = false,
+            Err(e) => tracing::warn!(error = %e, "could not save session in keychain; will retry"),
+        }
     }
 
     async fn sync(&mut self) -> Res {
@@ -516,6 +562,7 @@ impl Agent {
 
     async fn logout(&mut self) -> Res {
         self.lock();
+        self.session = None;
         if let Some(file) = self.account.take() {
             let a = &file.account;
             if let Err(e) = self.secrets.delete(&a.endpoints.base, &a.email).await {
@@ -564,7 +611,113 @@ fn uuid_v4() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sangward_platform::InMemorySecretStore;
+    use sangward_platform::{InMemorySecretStore, SecretStoreError};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FlakyStore {
+        inner: InMemorySecretStore,
+        fail: AtomicBool,
+    }
+
+    impl SecretStore for FlakyStore {
+        fn load<'a>(
+            &'a self,
+            server: &'a str,
+            email: &'a str,
+        ) -> sangward_platform::secret_store::BoxFuture<
+            'a,
+            Result<Option<StoredCredentials>, SecretStoreError>,
+        > {
+            self.inner.load(server, email)
+        }
+
+        fn store<'a>(
+            &'a self,
+            server: &'a str,
+            email: &'a str,
+            creds: &'a StoredCredentials,
+        ) -> sangward_platform::secret_store::BoxFuture<'a, Result<(), SecretStoreError>> {
+            Box::pin(async move {
+                if self.fail.load(Ordering::SeqCst) {
+                    Err(SecretStoreError::Unavailable("test".into()))
+                } else {
+                    self.inner.store(server, email, creds).await
+                }
+            })
+        }
+
+        fn delete<'a>(
+            &'a self,
+            server: &'a str,
+            email: &'a str,
+        ) -> sangward_platform::secret_store::BoxFuture<'a, Result<(), SecretStoreError>> {
+            self.inner.delete(server, email)
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_session_write_keeps_latest_token_and_retries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(FlakyStore {
+            inner: InMemorySecretStore::new(),
+            fail: AtomicBool::new(true),
+        });
+        let mut a = Agent::new(
+            Cache::new(tmp.path()),
+            store.clone(),
+            Duration::from_secs(900),
+        );
+        a.session = Some(Session {
+            server: "https://example.com".into(),
+            email: "a@example.com".into(),
+            credentials: StoredCredentials {
+                device_id: "device".into(),
+                refresh_token: Some("rotated".to_owned().into()),
+            },
+            dirty: true,
+        });
+        a.persist_session().await;
+        assert!(a.session.as_ref().unwrap().dirty);
+        assert_eq!(
+            a.session
+                .as_ref()
+                .unwrap()
+                .credentials
+                .refresh_token
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "rotated"
+        );
+        a.lock();
+        assert!(a.session.is_some());
+        store.fail.store(false, Ordering::SeqCst);
+        a.persist_session().await;
+        assert!(!a.session.as_ref().unwrap().dirty);
+        let saved = store
+            .load("https://example.com", "a@example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.refresh_token.unwrap().expose_secret(), "rotated");
+        a.lock();
+        assert!(a.session.is_none());
+        a.session = Some(Session {
+            server: "https://example.com".into(),
+            email: "a@example.com".into(),
+            credentials: saved_credentials("another"),
+            dirty: true,
+        });
+        a.logout().await.unwrap();
+        assert!(a.session.is_none());
+    }
+
+    fn saved_credentials(token: &str) -> StoredCredentials {
+        StoredCredentials {
+            device_id: "device".into(),
+            refresh_token: Some(token.to_owned().into()),
+        }
+    }
 
     fn agent(dir: &std::path::Path) -> Agent {
         Agent::new(

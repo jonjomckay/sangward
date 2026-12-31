@@ -48,6 +48,9 @@ lists what it does **not** protect against.
   password are the defence.
 - The refresh token in the Secret Service is protected only as well as your
   keyring (usually unlocked at login).
+- If saving a session to the keyring fails, the agent retains the refresh token
+  in memory, including while locked, and retries the write. An agent restart
+  loses an unsaved token.
 - `--insecure-allow-http` sends the master password *hash* and tokens in
   cleartext. Only use it on trusted networks.
 - Only the authenticator-app (TOTP) 2FA provider is supported. Accounts that
