@@ -91,6 +91,11 @@ Lock the vault from the padlock button or the tray. The sync button fetches
 changes you've made in other apps. On the login and unlock screens the master
 password field is focused for you, so you can start typing straight away.
 
+For troubleshooting, the auto-started agent writes logs to
+`${XDG_STATE_HOME:-~/.local/state}/sangward/agent.log` and keeps one rotated
+backup. Review logs for private information before sharing them. Agents started
+by a service manager write to standard error instead.
+
 **Preferences** (in the menu, or `Ctrl+,`) hold two timeouts: how long a copied
 secret stays on the clipboard before it is cleared, and how long the vault may
 sit idle before it locks itself. Changes apply immediately and are remembered

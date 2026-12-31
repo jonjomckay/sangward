@@ -98,9 +98,10 @@ pub async fn ensure_agent(socket: &Path, opts: &SpawnOptions) -> Result<Client, 
         .args(&opts.extra_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null());
-    // Keep agent logs if the caller redirected them (SANGWARD_AGENT_LOG), else discard.
+    // Explicit redirection remains supported; otherwise the agent manages a bounded log.
     match std::env::var_os("SANGWARD_AGENT_LOG") {
         Some(path) => {
+            cmd.env_remove("SANGWARD_DEFAULT_AGENT_LOG");
             let f = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -109,7 +110,26 @@ pub async fn ensure_agent(socket: &Path, opts: &SpawnOptions) -> Result<Client, 
             cmd.stderr(f);
         }
         None => {
-            cmd.stderr(Stdio::null());
+            let state = std::env::var_os("XDG_STATE_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_absolute())
+                        .map(|p| p.join(".local/state"))
+                })
+                .ok_or_else(|| {
+                    SpawnError::Spawn(
+                        std::io::Error::other("cannot determine agent log directory: HOME and XDG_STATE_HOME are unavailable"),
+                        bin.clone(),
+                    )
+                })?;
+            cmd.env(
+                "SANGWARD_DEFAULT_AGENT_LOG",
+                state.join("sangward/agent.log"),
+            );
+            cmd.stderr(Stdio::inherit());
         }
     }
     // Own process group: the agent survives the frontend's terminal/Ctrl-C.

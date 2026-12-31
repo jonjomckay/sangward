@@ -110,7 +110,7 @@ through it.
 | `SANGWARD_SECRET_STORE` / `--secret-store` | `secret-service` (default) or `memory` (tests). |
 | `SANGWARD_AUTO_LOCK_SECS` | Agent auto-lock timeout (default 900; a frontend-spawned agent is told to use the saved `auto_lock_secs` setting instead). |
 | `SANGWARD_LOG` | `tracing` filter (agent default `info`, frontends `warn`). |
-| `SANGWARD_AGENT_LOG` | File for a spawned agent's output (default: discarded). |
+| `SANGWARD_AGENT_LOG` | Override the spawned agent's log file (the caller manages its size and permissions). By default, logs go to `$XDG_STATE_HOME/sangward/agent.log` or `~/.local/state/sangward/agent.log`, with one rotated backup. |
 | `SANGWARD_GTK_AGENT_ARGS` | Extra args for an agent spawned by the GUI. |
 | `SSL_CERT_FILE` | Extra CA for the agent (private CAs, the test harness). |
 

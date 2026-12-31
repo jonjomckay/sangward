@@ -5,6 +5,7 @@
 //! logs to stderr -> journal).
 
 mod hardening;
+mod rolling_log;
 mod state;
 
 use std::path::PathBuf;
@@ -56,7 +57,10 @@ struct Args {
 
 #[tokio::main]
 async fn main() {
-    init_logging();
+    if let Err(e) = init_logging() {
+        eprintln!("cannot initialise agent logging: {e}");
+        std::process::exit(1);
+    }
     hardening::harden_process();
     if let Err(e) = run(Args::parse()).await {
         tracing::error!("{e:#}");
@@ -64,14 +68,25 @@ async fn main() {
     }
 }
 
-fn init_logging() {
+fn init_logging() -> std::io::Result<()> {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_env("SANGWARD_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_target(false)
-        .init();
+    if let Some(path) = std::env::var_os("SANGWARD_DEFAULT_AGENT_LOG") {
+        let log = rolling_log::RollingLog::open(path.into())?;
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(move || log.clone())
+            .with_ansi(false)
+            .with_target(false)
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .with_target(false)
+            .init();
+    }
+    Ok(())
 }
 
 async fn run(args: Args) -> anyhow::Result<()> {

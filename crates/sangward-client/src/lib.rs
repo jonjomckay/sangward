@@ -70,7 +70,7 @@ impl From<IpcError> for UiError {
             (_, Some(ErrorKind::InvalidCredentials)) => "Invalid master password".to_owned(),
             (_, Some(ErrorKind::InvalidTwoFactor)) => "Invalid two-factor code".to_owned(),
             (_, Some(ErrorKind::Locked)) => "Vault is locked".to_owned(),
-            (_, Some(ErrorKind::LoggedOut)) => "Not logged in".to_owned(),
+            (IpcError::Agent { message, .. }, Some(ErrorKind::LoggedOut)) => message.clone(),
             _ => e.to_string(),
         };
         UiError { kind, message }
@@ -421,6 +421,12 @@ mod tests {
         }
         .into();
         assert_eq!(e.message, "Invalid master password");
+        let e: UiError = IpcError::Agent {
+            kind: ErrorKind::LoggedOut,
+            message: "No saved session; log in again to sync".into(),
+        }
+        .into();
+        assert_eq!(e.message, "No saved session; log in again to sync");
         assert_eq!(AppState::from(LockState::Locked), AppState::Locked);
     }
 }
